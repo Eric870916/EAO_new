@@ -7,10 +7,11 @@ import math
 import multiprocessing as mp
 import random
 import numpy as np
-from functools import partial
+import json
+from src.solver_template.external import ExternalSolver, run_external
 from src.problem_template.comp_problem_numba import Com_Problem_Numba
 from src.problem_template.CMOP_generator import CMOP_Generator_Numba
-from src.solver_template.EA_self_adaptive_framework import Solver
+from src.solver_template.EA_self_adaptive_framework import Solver, EVAL_TERMINATION
 from src.solver_template.MOEAD_framework import MOEADSolver
 
 
@@ -102,7 +103,8 @@ def _get_cmop_config(problem_chrom):
     phi = problem_chrom.get_phi_dict()
     return problem_chrom.m, problem_chrom.n, problem_chrom.lb, problem_chrom.ub, phi
 
-def _evaluation_worker_task(solver_chrom, problem_chrom, max_retries, repeat_idx=1, total_repeats=1):
+def _evaluation_worker_task(solver_chrom, problem_chrom, max_retries, repeat_idx=1,
+                            total_repeats=1, budget=None, external_seed=None, record_fe=False):
     """
     Top-level function for multiprocessing, ensuring it's completely picklable.
     Runs the simulation once with the given solver and problem with retries.
@@ -143,20 +145,20 @@ def _evaluation_worker_task(solver_chrom, problem_chrom, max_retries, repeat_idx
                 lb,
                 ub
             )
-            # Fetch parsed solver gene to ensure integer mapping for dict lookups
-            safe_solver_gene = solver_chrom.get_parsed_gene()
-            
-            # Run solver once
-            solver = Solver(
-                safe_solver_gene,
-                dim,
-                lb,
-                ub
-            )
             t_start = time.perf_counter()
-            obj_value, _, max_value = solver.optimize(problem=problem, run=repeat_idx, total_runs=total_repeats, result_dir=None, record_data=False, display=False)
+            if isinstance(solver_chrom, ExternalSolver):
+                if external_seed is None:
+                    raise ValueError("External solver requires an explicit repeat seed")
+                _, obj_value, max_value, fe = run_external(
+                    solver_chrom.name, problem, dim, lb, ub, budget, external_seed)
+            else:
+                solver = Solver(solver_chrom.get_parsed_gene(), dim, lb, ub, max_evaluations=budget)
+                obj_value, fe, max_value = solver.optimize(
+                    problem=problem, run=repeat_idx, total_runs=total_repeats,
+                    result_dir=None, record_data=False, display=False)
             t_elapsed = time.perf_counter() - t_start
-            return _validate_result((obj_value, max_value, t_elapsed))
+            triple = _validate_result((obj_value, max_value, t_elapsed))
+            return (triple, fe) if record_fe else triple
         except Exception as e:
             last_error = e
             print(f"[EvalError][Retry {attempt}] {e}")
@@ -185,6 +187,10 @@ class Evaluator:
         self.seed_ctrl = seed_ctrl
         self.current_solver = None
         self.current_problem = None
+        self.audit_path = None
+        self.budget = config.get('training_budget', EVAL_TERMINATION)
+        if type(self.budget) is not int or self.budget <= 0:
+            raise ValueError("training_budget must be a positive integer")
         
         cfg_workers = config.get('n_workers')
         if cfg_workers is not None and cfg_workers > 0:
@@ -223,17 +229,60 @@ class Evaluator:
         random.seed(seed)
         np.random.seed(seed)
 
+    def begin_stage(self, result_dir, round_id, phase):
+        self.audit_path = result_dir / 'solver_repeats.jsonl'
+        self.round_id = round_id
+        self.phase = phase
+        self.candidate_count = 0
+        self.seed_offset = int(np.random.SeedSequence(
+            [self.config['seed'], round_id]).generate_state(1)[0])
+
     def _execute_evaluation(self, args):
         '''
         Helper method to run the evaluation tasks either sequentially or in parallel.
         Returns the raw list of results.
         '''
+        records = []
+        if self.audit_path is not None:
+            tasks = []
+            for solver, problem, retries, repeat_id, repeats in args:
+                if repeat_id == 1:
+                    self.candidate_count += 1
+                external = isinstance(solver, ExternalSolver)
+                seed = None
+                if external:
+                    # External bootstrap is PG1 only. Dispatch ordinals are assigned
+                    # by the parent, never by worker scheduling or UUID generation.
+                    ordinal = (self.candidate_count - 1) * repeats + repeat_id - 1
+                    if ordinal >= 2**32:
+                        raise ValueError("Too many external repeats for distinct uint32 seeds")
+                    seed = (self.seed_offset + ordinal) % 2**32
+                record = dict(round=self.round_id, phase=self.phase, candidate=self.candidate_count,
+                              problem_id=problem.id, repeat=repeat_id, seed=seed,
+                              solver=solver.name if external else 'native',
+                              nominal_fe=self.budget)
+                if external:
+                    record['problem_gene'] = problem.get_parsed_gene()
+                else:
+                    record['solver_chromosome_id'] = solver.id
+                records.append(record)
+                tasks.append((solver, problem, retries, repeat_id, repeats, self.budget, seed, True))
+            args = tasks
         if self.pool:
             results = self.pool.starmap(_evaluation_worker_task, args)
         else:
             # Sequential execution
             results = [_evaluation_worker_task(*arg) for arg in args]
             
+        if records:
+            triples = []
+            with self.audit_path.open('a', encoding='utf-8') as handle:
+                for record, (triple, fe) in zip(records, results):
+                    best, maximum, elapsed = triple
+                    record.update(best=best, observed_max=maximum, elapsed=elapsed, actual_fe=int(fe))
+                    handle.write(json.dumps(record, allow_nan=False) + '\n')
+                    triples.append(triple)
+            return triples
         return results
 
     def evaluate_solver(self, solver_chrom):

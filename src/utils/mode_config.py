@@ -11,6 +11,14 @@ def apply_mode_templates(config):
 
     config.setdefault('solver', {})
     config.setdefault('problem', {})
+    initial = config.setdefault('initial_solver', 'random_native')
+    if initial not in ('random_native', 'lshade'):
+        raise ValueError("initial_solver must be random_native or lshade")
+    if mode == 'multi' and initial == 'lshade':
+        raise ValueError("lshade initialization requires single-objective mode")
+    seed = config.get('seed')
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
+        raise ValueError("seed must be an integer in 0..4294967295")
 
     if mode == 'multi':
         config['solver']['template'] = 'moead'

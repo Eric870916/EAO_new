@@ -33,7 +33,7 @@ def get_reference_dir(suite='cec2014'):
     )
 
 
-def load_reference_results(reference_dir, dimension, suite='cec2014'):
+def load_reference_results(reference_dir, dimension, suite='cec2014', *, algorithms=None):
     """Load the 30-function, 30-run reference arrays and verify archived hashes."""
     suite = _normalize_suite(suite)
     reference_dir = get_reference_dir(suite) if reference_dir is None else Path(reference_dir)
@@ -43,7 +43,18 @@ def load_reference_results(reference_dir, dimension, suite='cec2014'):
         if 'suite' in manifest and _normalize_suite(manifest['suite']) != suite:
             raise ValueError(f'Reference manifest belongs to {manifest["suite"]}, not {suite}')
         entries = [entry for entry in manifest['files'] if entry['dimension'] == dimension]
+        if algorithms is not None:
+            if (manifest.get('suite') != 'CEC2014' or suite != 'cec2014'
+                    or manifest.get('objective') != 'error = raw objective - 100 * function_id; lower is better'
+                    or manifest.get('function_ids') != list(range(1, 31)) or manifest.get('runs') != 30):
+                raise ValueError('Expected a CEC2014 reference manifest for F1-F30, 30 runs, on the CEC error scale')
+            entries = [entry for entry in entries if entry['algorithm'] in algorithms]
+            missing = set(algorithms) - {entry['algorithm'] for entry in entries}
+            if missing:
+                raise ValueError(f'Missing {dimension}D reference algorithms: {", ".join(sorted(missing))}')
     else:
+        if algorithms is not None:
+            raise ValueError(f'Missing reference manifest for {", ".join(algorithms)}: {manifest_path}')
         prefix = 'rand_gen_prob_' if suite == 'sampled' else 'benchmark_'
         entries = [
             {
@@ -61,9 +72,14 @@ def load_reference_results(reference_dir, dimension, suite='cec2014'):
         if path.resolve().parent != reference_dir.resolve():
             raise ValueError('Reference manifest filenames must stay inside the reference directory')
         data = path.read_bytes()
+        if algorithms is not None and not entry.get('sha256'):
+            raise ValueError(f'Missing SHA-256 for {entry["algorithm"]}: {path.name}')
         if entry.get('sha256') and hashlib.sha256(data).hexdigest() != entry['sha256']:
             raise ValueError(f'Reference file hash does not match its manifest: {path.name}')
-        values = np.asarray(pickle.loads(data), dtype=float)
+        try:
+            values = np.asarray(pickle.loads(data), dtype=float)
+        except (pickle.UnpicklingError, EOFError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f'Invalid reference data for {entry["algorithm"]}: {path.name}') from exc
         if values.shape != (30, 30) or not np.isfinite(values).all():
             raise ValueError(f'Reference results must contain 30 finite runs for all 30 functions: {path.name}')
         algorithm = entry['algorithm']
@@ -99,6 +115,7 @@ def export_comparison_tables(report, output_dir):
     for index, function_id in enumerate(report['function_ids']):
         representative = comparisons[algorithms[0]]['functions'][index]
         solver_id = team['selected_solver_ids'][index]
+        member_round = report['member_rounds'][solver_id - 1] if 'member_rounds' in report else solver_id
         row = {'Benchmark': function_id}
         for algorithm in algorithms:
             result = comparisons[algorithm]['functions'][index]
@@ -106,7 +123,7 @@ def export_comparison_tables(report, output_dir):
                 f"{result['reference_mean']:.4e} ({result['reference_std']:.4e}) {result['outcome']}"
             )
         row['Representative solver'] = (
-            f"{representative['team_mean']:.4e} ({representative['team_std']:.4e}) [S{solver_id}]"
+            f"{representative['team_mean']:.4e} ({representative['team_std']:.4e}) [S{member_round}]"
         )
         table_rows.append(row)
         representative_rows.append({
@@ -135,8 +152,16 @@ def export_comparison_tables(report, output_dir):
     }
 
 
+def representative_indices(means):
+    """One member per function, resolving exact mean ties in manifest order."""
+    if not np.isfinite(means).all():
+        raise ValueError('Solver sample means must be finite')
+    return np.argmin(means, axis=0)
+
+
 def compare_results(solver_results, benchmark_ids, reference_dir, dimension, output_dir,
-                    alpha=0.05, suite='cec2014'):
+                    alpha=0.05, suite='cec2014', member_rounds=None, *,
+                    algorithms=None, full_team_only=False):
     """Compare every first-k team using the legacy best-mean and rank-sum rules.
 
     ``solver_results`` has shape (solvers, functions, runs), in round order.
@@ -168,20 +193,22 @@ def compare_results(solver_results, benchmark_ids, reference_dir, dimension, out
     ):
         raise ValueError('solver_results must be a finite, nonempty (solvers, functions, runs) array')
 
-    references = load_reference_results(reference_dir, dimension, suite=suite)
+    references = load_reference_results(reference_dir, dimension, suite=suite, algorithms=algorithms)
     means = np.mean(values, axis=2)
-    if not np.isfinite(means).all():
-        raise ValueError('Solver sample means must be finite')
     manifest_path = Path(reference_dir) / 'manifest.json'
     reference_manifest = (
         json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.is_file() else None
     )
+    if algorithms is not None:
+        reference_manifest['files'] = [entry for entry in reference_manifest['files']
+                                       if entry['algorithm'] in references and entry['dimension'] == dimension]
     report = {
         'schema_version': 1,
         'suite': 'SAMPLED' if suite == 'sampled' else 'CEC2014',
         'dimension': dimension,
         'function_ids': benchmark_ids,
         'runs_per_solver': values.shape[2],
+        'member_rounds': list(range(1, values.shape[0] + 1)) if member_rounds is None else member_rounds,
         'objective_scale': 'raw_composite_objective' if suite == 'sampled' else 'cec_error_f_minus_100F',
         'objective': (
             'raw legacy composite objective; lower is better; no CEC bias subtraction'
@@ -200,11 +227,12 @@ def compare_results(solver_results, benchmark_ids, reference_dir, dimension, out
             'outcome': '+ = team wins, = = tie, - = team loses; lower complete-sample mean wins',
             'comparison_table': {
                 'team_size': values.shape[0],
-                'reference_column_order': ['CMA-ES', 'ES', 'JHSolver', 'L-SHADE', 'SGA'],
+                'reference_column_order': [label for name, label in REFERENCE_LABELS.items()
+                                           if algorithms is None or name in references],
                 'numeric_format': '.4e',
                 'outcome_direction': 'team',
                 'footer_order': ['wins', 'ties', 'losses'],
-                'representative_solver': 'mean (population std) [S + 1-based round-order solver ID]',
+                'representative_solver': 'mean (population std) [S + source round, including bootstrap round 0]',
             },
         },
         'reference_manifest': reference_manifest,
@@ -219,8 +247,9 @@ def compare_results(solver_results, benchmark_ids, reference_dir, dimension, out
         'reference_mean', 'reference_std', 'team_runs', 'reference_runs',
         'samples_tested_per_group', 'p_value', 'outcome',
     ]
-    for team_size in range(1, values.shape[0] + 1):
-        selected = np.argmin(means[:team_size], axis=0)
+    first_size = values.shape[0] if full_team_only else 1
+    for team_size in range(first_size, values.shape[0] + 1):
+        selected = representative_indices(means[:team_size])
         team_values = values[selected, np.arange(len(benchmark_ids))]
         team_report = {
             'team_size': team_size,

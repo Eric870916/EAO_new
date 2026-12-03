@@ -29,8 +29,10 @@ def ga_config():
 def mock_evaluator():
     # An evaluator mock that returns dummy fitnesses
     evaluator = MagicMock()
-    # Problem evaluation returns high value (difficutly)
-    evaluator.evaluate_problem.return_value = 100.0
-    # Solver evaluation returns low value (loss)
-    evaluator.evaluate_solver.return_value = 5.0
+    def assign_scores(population):
+        for index, chromosome in enumerate(population):
+            chromosome.fitness = float(index)
+
+    evaluator.evaluate_problem_population.side_effect = assign_scores
+    evaluator.evaluate_solver_population.side_effect = assign_scores
     return evaluator

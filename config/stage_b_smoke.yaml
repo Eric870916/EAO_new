@@ -1,0 +1,22 @@
+mode: single
+result_root: results/stage_b_smoke
+rounds: 2
+use_parallel: true
+n_workers: 2
+max_retries: 3
+training_budget: 1200
+solver:
+  pop_size: 4
+  generations: 1
+  k_tournament: 4
+  crossover_rate: 0.9
+  mutation_rate: 0.09090909090909091
+  repeat: 2
+problem:
+  pop_size: 4
+  generations: 1
+  k_tournament: 2
+  crossover_rate: 0.9
+  xover_alpha: 0.8
+  mutation_rate: 0.016666666666666666
+  repeat: 2

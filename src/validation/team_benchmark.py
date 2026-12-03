@@ -39,13 +39,14 @@ def _summary_path(experiment_path):
 
 
 def load_solver_team(experiment_path):
-    """Load round winners in saved order, keeping identical genes in distinct rounds."""
+    """Read the saved team, checking mixed membership against the winner archive."""
     source = _summary_path(experiment_path)
     with source.open(encoding="utf-8") as handle:
         rows = json.load(handle)
     if not isinstance(rows, list) or not rows:
         raise ValueError("rounds_summary.json must contain a nonempty list of rounds")
     config_file = source.parent / "config_dump.yaml"
+    config = {}
     if config_file.exists():
         import yaml
 
@@ -56,9 +57,27 @@ def load_solver_team(experiment_path):
         if (config.get("mode", "single") != "single"
                 or config.get("solver", {}).get("template") == "moead"):
             raise ValueError("Benchmark team validation requires a single-objective experiment")
+    team_file = source.parent / "solver_team.json"
+    saved = None
+    if team_file.exists():
+        saved = json.loads(team_file.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or saved.get("schema_version") != 1:
+            raise ValueError("Invalid solver_team.json")
+    initial = config.get("initial_solver", saved.get("initial_solver") if saved is not None else "random_native")
+    for row in rows:
+        opponent = row.get("pg_opponent") if isinstance(row, dict) else None
+        if isinstance(opponent, dict) and "external" in opponent and initial != "lshade":
+            raise ValueError("External S0 in rounds_summary.json requires the matching mixed solver_team.json")
     team = []
+    if initial == "lshade":
+        from src.solver_template.external import external_descriptor
+        if not saved:
+            raise ValueError("Incomplete L-SHADE experiment: solver_team.json with S0 is required")
+        team.append({"solver_id": 1, "round": 0, "external": external_descriptor(initial)})
+    elif initial != "random_native":
+        raise ValueError(f"Unsupported initial_solver: {initial}")
     seen_rounds = set()
-    for index, row in enumerate(rows, 1):
+    for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Every saved round must be a mapping")
         round_id = _positive_integer(row.get("round"), "round")
@@ -75,7 +94,9 @@ def load_solver_team(experiment_path):
                     or not low <= value <= high):
                 raise ValueError(f"Round {round_id}: invalid solver gene {raw_gene}")
             gene.append(int(value))
-        team.append({"solver_id": index, "round": round_id, "gene": gene})
+        team.append({"solver_id": len(team) + 1, "round": round_id, "gene": gene})
+    if saved is not None and (saved.get("initial_solver") != initial or saved.get("members") != team):
+        raise ValueError("Incomplete or inconsistent solver_team.json: S0 and winners must match")
     return team
 
 
@@ -200,9 +221,15 @@ def _run_benchmark_task(task):
 
             problem = cec14_benchmark(task["dimension"], task["function_id"])
             lower_bound, upper_bound = -100, 100
-        solver = Solver(task["gene"], task["dimension"], lower_bound, upper_bound,
-                        max_evaluations=task["max_evaluations"])
-        objective, evaluations, _ = solver.optimize(problem, record_data=False, display=False)
+        if "external" in task:
+            from src.solver_template.external import run_external
+            _, objective, _, evaluations = run_external(
+                task["external"]["name"], problem, task["dimension"], lower_bound, upper_bound,
+                task["max_evaluations"], task["seed"])
+        else:
+            solver = Solver(task["gene"], task["dimension"], lower_bound, upper_bound,
+                            max_evaluations=task["max_evaluations"])
+            objective, evaluations, _ = solver.optimize(problem, record_data=False, display=False)
         record = {name: task[name] for name in ("solver_id", "round", "function_id", "run_id", "seed")}
         record.update(objective=float(objective), evaluations=int(evaluations),
                       seconds=time.perf_counter() - started)

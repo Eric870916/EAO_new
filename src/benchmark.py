@@ -13,7 +13,7 @@ def _configure_threads():
         os.environ[name] = "1"
 
 
-def load_completed_results(result_dir):
+def load_completed_results(result_dir, *, expected_manifest=None):
     """Validate a finished run and return manifest plus [solver, function, run]."""
     import numpy as np
 
@@ -27,6 +27,12 @@ def load_completed_results(result_dir):
             or manifest.get("suite") not in supported_scales
             or manifest.get("objective_scale") != supported_scales[manifest["suite"]]):
         raise ValueError("Unsupported benchmark manifest or objective scale")
+    if expected_manifest is not None:
+        from src.validation.team_benchmark import _validate_record, task_seed
+
+        for field, expected_value in expected_manifest.items():
+            if manifest.get(field) != expected_value:
+                raise ValueError(f"Benchmark manifest disagrees with this experiment or protocol: {field}")
     team = manifest["team"]
     function_ids = manifest["function_ids"]
     runs = manifest["runs"]
@@ -40,7 +46,8 @@ def load_completed_results(result_dir):
     records = json.loads((result_dir / "records.json").read_text(encoding="utf-8"))
     expected = len(team) * len(function_ids) * runs
     if not isinstance(records, list) or len(records) != expected:
-        raise ValueError(f"Benchmark is incomplete: expected {expected} run records")
+        found = len(records) if isinstance(records, list) else "invalid"
+        raise ValueError(f"Benchmark is incomplete: found {found}, expected {expected} run records")
     solver_indices = {sid: index for index, sid in enumerate(solver_ids)}
     function_indices = {fid: index for index, fid in enumerate(function_ids)}
     values = np.empty((len(team), len(function_ids), runs), dtype=float)
@@ -48,9 +55,14 @@ def load_completed_results(result_dir):
     for record in records:
         sid, fid, run_id = record["solver_id"], record["function_id"], record["run_id"]
         key = sid, fid, run_id
-        if (sid not in solver_indices or fid not in function_indices
+        if (type(sid) is not int or type(fid) is not int or sid not in solver_indices or fid not in function_indices
                 or type(run_id) is not int or not 1 <= run_id <= runs or key in seen):
             raise ValueError(f"Unexpected or duplicate run record: {key}")
+        if expected_manifest is not None:
+            task = dict(team[solver_indices[sid]], function_id=fid, run_id=run_id,
+                        seed=task_seed(manifest["seed"], sid, fid, run_id, runs),
+                        max_evaluations=manifest["max_evaluations"])
+            _validate_record(record, {key: task})
         if isinstance(record["objective"], (bool, str)):
             raise ValueError(f"Invalid objective in run record: {key}")
         value = float(record["objective"])
@@ -72,6 +84,7 @@ def compare_benchmark(result_dir, reference_dir=None, output_dir=None, alpha=0.0
         values, manifest["function_ids"],
         Path(reference_dir).resolve() if reference_dir else get_reference_dir(suite),
         manifest["dimension"], destination, alpha=alpha, suite=suite,
+        member_rounds=[member["round"] for member in manifest["team"]],
     )
     # Keep the mapping from array positions in comparison tables to saved rounds.
     context = {
@@ -104,7 +117,7 @@ def _progress(record, completed, total):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    run = subparsers.add_parser("run", help="Evaluate the best solver from every saved round")
+    run = subparsers.add_parser("run", help="Evaluate the saved team in member order")
     run.add_argument("--experiment", required=True, help="Experiment directory or rounds_summary.json")
     run.add_argument("--suite", choices=("cec2014", "sampled"), default="cec2014",
                      help="CEC2014 or the fixed legacy randomly sampled problem sets")
@@ -124,6 +137,11 @@ def build_parser():
     compare.add_argument("--reference-dir", default=None)
     compare.add_argument("--output", default=None)
     compare.add_argument("--alpha", type=float, default=0.05)
+    representatives = subparsers.add_parser(
+        "representatives", help="Report one mixed team's CEC2014 representatives and four baseline comparisons")
+    representatives.add_argument("--experiment", required=True, type=Path)
+    representatives.add_argument("--reference-dir", type=Path, default=None,
+                                 help="CEC2014 reference archive with a checksummed manifest")
     return parser
 
 
@@ -132,6 +150,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     _configure_threads()
     try:
+        if args.command == "representatives":
+            from src.validation.representatives import analyze_experiment
+
+            path, complete = analyze_experiment(args.experiment, args.reference_dir)
+            print(f"{'Complete' if complete else 'Pending dimensions or comparisons'}: {path}")
+            return 0 if complete else 1
         if not 0 < args.alpha < 1:
             raise ValueError("alpha must be between 0 and 1")
         if args.command == "compare":

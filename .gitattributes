@@ -1,0 +1,2 @@
+# Preserve the archived SHA-256 bytes of the CEC2014 permutation tables on Windows.
+src/problem_template/cec2014/input_data/shuffle_data_*.txt text eol=lf

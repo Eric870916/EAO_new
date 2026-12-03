@@ -66,3 +66,51 @@ py -3.15 -m src.benchmark run --experiment results\exp_2026-11-03_01-18-08 --dim
 
 See [validation/README.md](validation/README.md) for 30D experiments, checkpoints,
 sampled suites (`--suite sampled`), resuming, output formats, and comparison rules.
+
+### Optional L-SHADE initialization on Windows
+
+Single-objective training defaults to `random_native`. The saved native team
+contains one SG winner per round, including repeated genes. With
+`--initial-solver lshade`, PG1 faces external S0, PG2 faces S1 and each later
+PG faces the previous SG winner. After seven rounds the mixed team has eight
+members. Numeric solver ID 1 denotes S0 in this team. Keep `config_dump.yaml`,
+`rounds_summary.json` and `solver_team.json` together when moving a mixed run.
+Legacy native summaries still load. Benchmark resume requires the original
+source path and a matching manifest. Each training run has its own `main.log`.
+Single-objective runs also write the actual FE and timing of each solver repeat.
+
+```powershell
+python -m src.main --config config/stage_b_smoke.yaml --seed 4862
+python -m src.main --config config/stage_b_smoke.yaml --seed 4862 --initial-solver lshade
+```
+
+For external solver execution, the verified Windows environment used Python
+3.10.22, NumPy 1.23.5, SciPy 1.13.1 and Numba 0.58.1. It used the
+`pyade` package and `pyade_python-1.1.dist-info` metadata from a verified
+legacy installation of the `pyade-python` distribution. A public installation
+artifact with identical source bytes has yet to be verified. Partners with
+access to that distribution can prepare a separate environment and run the
+following check from the repository root. It validates the version and both
+source hashes in `src/solver_template/external.py`. The implementation uses
+NumPy's legacy `np.float` alias.
+
+```powershell
+python -c "from src.solver_template.external import load_external; print(load_external('lshade').apply)"
+```
+
+### Representatives for one completed CEC2014 team
+
+```powershell
+python -m src.benchmark representatives --experiment "results\<mixed-run>"
+```
+
+Supply one seven-round mixed run with 10D and 30D endpoints (30 functions,
+30 runs per member, benchmark seed 2026). Find counts and per-instance choices
+in `benchmark/representatives/` and full-team tables, p-values and win/tie/loss
+counts in each dimension's `comparison_four_baselines/`. The lowest unrounded
+mean wins each function, with exact ties going to the first manifest member.
+All 30 errors of that member enter the two-sided unpaired rank-sum test against
+CMA-ES, ES, JHSolver and SGA. Signs follow the team's mean error at unadjusted
+alpha 0.05. A partial run reports completed dimensions and exits with status 1.
+The separate `compare` command still evaluates all team prefixes and archived
+references. Both report endpoint performance under nominal evaluation budgets.

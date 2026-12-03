@@ -15,7 +15,7 @@ def test_solver_generator_init(ga_config, base_generator_deps):
     
     assert generator.population == []
     assert generator.best_solution is None
-    assert generator.history == {}
+    assert generator.history == []
 
 def test_solver_generator_initialize_population(ga_config, base_generator_deps):
     generator = SolverGenerator(ga_config, base_generator_deps['evaluator'], base_generator_deps['logger'])
@@ -25,8 +25,8 @@ def test_solver_generator_initialize_population(ga_config, base_generator_deps):
     # Check size based on pop_size from config
     assert len(generator.population) == 10
     assert generator.best_solution is not None
-    # Check that evaluation happened (called for each population member)
-    assert base_generator_deps['evaluator'].evaluate_solver.call_count == 10
+    base_generator_deps['evaluator'].evaluate_solver_population.assert_called_once_with(generator.population)
+    assert generator.best_solution.fitness == 0.0
 
 def test_problem_generator_initialize_population(ga_config, base_generator_deps):
     generator = ProblemGenerator(ga_config, base_generator_deps['evaluator'], base_generator_deps['logger'])
@@ -35,4 +35,5 @@ def test_problem_generator_initialize_population(ga_config, base_generator_deps)
     
     assert len(generator.population) == 10
     assert generator.best_solution is not None
-    assert base_generator_deps['evaluator'].evaluate_problem.call_count == 10
+    base_generator_deps['evaluator'].evaluate_problem_population.assert_called_once_with(generator.population)
+    assert generator.best_solution.fitness == 9.0

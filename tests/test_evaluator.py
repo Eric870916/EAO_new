@@ -36,8 +36,8 @@ def test_evaluate_solver_sequential(mock_task, ga_config, mock_seed_ctrl):
     evaluator = Evaluator(ga_config, mock_seed_ctrl)
     evaluator.current_problem = MagicMock()
     
-    # Mock return value of _evaluation_worker_task (obj_value, max_value)
-    mock_task.return_value = (10.0, 50.0)
+    # Worker fitness contract: best, observed maximum, elapsed seconds.
+    mock_task.return_value = (10.0, 50.0, 0.01)
     
     solver_chrom = MagicMock()
     result = evaluator.evaluate_solver(solver_chrom)
@@ -60,7 +60,7 @@ def test_evaluate_problem_normalization_sequential(mock_task, ga_config, mock_se
     
     # Simulate 3 worker tasks returning (obj, max)
     # Global max across maxes is max(100, 100, 50) = 100.0
-    mock_task.side_effect = [(10.0, 100.0), (20.0, 100.0), (15.0, 50.0)]
+    mock_task.side_effect = [(10.0, 100.0, 0.01), (20.0, 100.0, 0.02), (15.0, 50.0, 0.03)]
     
     problem_chrom = MagicMock()
     result = evaluator.evaluate_problem(problem_chrom)
@@ -80,7 +80,7 @@ def test_evaluate_problem_zero_max(mock_task, ga_config, mock_seed_ctrl):
     evaluator.current_solver = MagicMock()
     
     # Simulate runs returning 0.0 max to test division guard
-    mock_task.side_effect = [(0.0, 0.0), (0.0, 0.0)]
+    mock_task.side_effect = [(0.0, 0.0, 0.01), (0.0, 0.0, 0.02)]
     
     problem_chrom = MagicMock()
     result = evaluator.evaluate_problem(problem_chrom)
